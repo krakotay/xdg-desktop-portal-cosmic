@@ -212,7 +212,15 @@ impl cosmic::Application for CosmicPortal {
                     && let Some(backend) = wl_output.backend().upgrade()
                 {
                     let conn = Connection::from_backend(backend);
-                    self.wayland_helper = Some(crate::wayland::WaylandHelper::new(conn));
+                    match crate::wayland::WaylandHelper::new(conn) {
+                        Ok(helper) => self.wayland_helper = Some(helper),
+                        Err(err) => {
+                            tracing::error!(
+                                "Failed to initialize the portal's Wayland queue: {err:#}"
+                            );
+                            return cosmic::iced::exit();
+                        }
+                    }
                 }
 
                 match o_event {

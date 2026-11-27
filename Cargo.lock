@@ -942,6 +942,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "138efcf0940a02ebf0cc8d1eff41a1682a46b431630f4c52450d6265876021fa"
 dependencies = [
  "calloop",
+ "log",
  "rustix 1.1.6",
  "wayland-backend",
  "wayland-client",
@@ -7916,6 +7917,7 @@ checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
 dependencies = [
  "cc",
  "downcast-rs",
+ "log",
  "rustix 1.1.6",
  "scoped-tls",
  "smallvec",
@@ -9110,6 +9112,7 @@ version = "1.12.0"
 dependencies = [
  "anyhow",
  "ashpd 0.13.13",
+ "calloop-wayland-source",
  "clap",
  "cosmic-bg-config",
  "cosmic-client-toolkit",
@@ -9140,8 +9143,10 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-journald",
+ "tracing-log",
  "tracing-subscriber",
  "url",
+ "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "wl-clipboard-rs",

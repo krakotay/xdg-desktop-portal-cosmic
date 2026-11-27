@@ -16,6 +16,8 @@ members = ["cosmic-portal-config"]
 [dependencies]
 anyhow = "1.0.105"
 ashpd = { version = "0.13", features = ["screencast"] }
+# Route the Wayland event source's errors through the portal's tracing subscriber.
+calloop-wayland-source = { version = "0.4.1", features = ["log"] }
 cosmic-files = { git = "https://github.com/pop-os/cosmic-files", default-features = false, features = [
     "gvfs",
     "wayland",
@@ -52,10 +54,13 @@ cosmic-config.workspace = true
 serde.workspace = true
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt", "sync"] }
+# Include diagnostics from the Wayland client backend in the same subscriber.
+wayland-backend = { version = "0.3.17", features = ["log"] }
 wayland-client = { version = "0.31.15" }
 wl-clipboard-rs = "0.9.4"
 tracing = "0.1.44"
 tracing-journald = { version = "0.3.2", optional = true }
+tracing-log = "0.2.0"
 tracing-subscriber = "0.3.23"
 log-panics = { version = "2.1.0", features = ["with-backtrace"] }
 

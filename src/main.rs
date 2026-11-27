@@ -24,6 +24,7 @@ mod screencast_thread;
 mod screenshot;
 mod subscription;
 mod wayland;
+mod wayland_log;
 mod widget;
 
 static DBUS_NAME: &str = "org.freedesktop.impl.portal.desktop.cosmic";
@@ -339,7 +340,8 @@ impl Settings {
 }
 
 fn main() -> cosmic::iced::Result {
-    let trace = tracing_subscriber::registry();
+    let trace =
+        tracing_subscriber::registry().with(wayland_log::SuppressDisconnectRepeats::default());
     let env_filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::WARN.into())
         .from_env_lossy();

@@ -125,8 +125,10 @@ struct AppData {
 
 impl Drop for AppData {
     fn drop(&mut self) {
-        tracing::error!("wayland thread crash; terminating");
-        std::process::exit(1);
+        if thread::panicking() {
+            tracing::error!("wayland thread crash; terminating");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -280,13 +282,12 @@ impl CursorSession {
 }
 
 impl WaylandHelper {
-    pub fn new(conn: wayland_client::Connection) -> Self {
-        // XXX unwrap
-        let (globals, mut event_queue) = registry_queue_init(&conn).unwrap();
+    pub fn new(conn: wayland_client::Connection) -> anyhow::Result<Self> {
+        let (globals, mut event_queue) = registry_queue_init(&conn)?;
         let qh = event_queue.handle();
         let registry_state = RegistryState::new(&globals);
         let screencopy_state = ScreencopyState::new(&globals, &qh);
-        let shm_state = Shm::bind(&globals, &qh).unwrap();
+        let shm_state = Shm::bind(&globals, &qh)?;
         let zwp_dmabuf = globals.bind(&qh, 4..=4, sctk::globals::GlobalData).ok();
         let wayland_helper = WaylandHelper {
             inner: Arc::new(WaylandHelperInner {
@@ -318,9 +319,7 @@ impl WaylandHelper {
             registry_state,
             seat_state: SeatState::new(&globals, &qh),
         };
-        event_queue.flush().unwrap();
-
-        event_queue.roundtrip(&mut data).unwrap();
+        event_queue.roundtrip(&mut data)?;
 
         // iced's event loop reads this connection's socket on its own thread and can queue events
         // for this queue at any moment. A thread in `blocking_dispatch` isn't woken by that and can
@@ -330,10 +329,15 @@ impl WaylandHelper {
                 let result = futures::executor::block_on(std::future::poll_fn(|cx| {
                     let result = event_queue.poll_dispatch_pending(cx, &mut data);
                     // Handlers send requests, and this replaces the flush `blocking_dispatch` did.
-                    if let Err(err) = event_queue.flush() {
-                        tracing::error!("wayland flush: {}", err);
+                    match event_queue.flush() {
+                        Ok(()) => result,
+                        Err(wayland_client::backend::WaylandError::Io(ref err))
+                            if err.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            result
+                        }
+                        Err(err) => std::task::Poll::Ready(Err(err.into())),
                     }
-                    result
                 }));
                 match result {
                     Ok(never) => match never {},
@@ -341,13 +345,17 @@ impl WaylandHelper {
                     Err(err @ DispatchError::BadMessage { .. }) => {
                         tracing::error!("wayland dispatch: {}", err);
                     }
-                    // Protocol or I/O error; the connection is unusable
-                    Err(err) => panic!("wayland dispatch: {}", err),
+                    // Winit owns this connection and exits its main loop on a fatal error.
+                    // Stop dispatching our queue and let the portal exit through Winit.
+                    Err(err) => {
+                        tracing::debug!("Closing the portal's Wayland queue: {err}");
+                        break;
+                    }
                 }
             }
         });
 
-        wayland_helper
+        Ok(wayland_helper)
     }
 
     pub fn dmabuf(&self) -> Option<DmabufHelper> {
