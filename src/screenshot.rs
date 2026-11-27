@@ -1,11 +1,9 @@
 #![allow(dead_code, unused_variables)]
 
 use cosmic::cosmic_config::CosmicConfigEntry;
-use cosmic::iced::clipboard::mime::AsMimeTypes;
 use cosmic::iced::keyboard::Key;
 use cosmic::iced::keyboard::key::Named;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::destroy_layer_surface;
-use cosmic::iced::runtime::clipboard;
 use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{
     IcedOutput, SctkLayerSurfaceSettings,
 };
@@ -17,7 +15,6 @@ use cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::Sta
 use futures::stream::{self, StreamExt};
 use image::RgbaImage;
 use rustix::fd::AsFd;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::num::NonZeroU32;
@@ -26,6 +23,7 @@ use tokio::sync::mpsc::Sender;
 
 use wayland_client::protocol::wl_output::{Transform, WlOutput};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
+use wl_clipboard_rs::copy;
 
 use crate::app::{CosmicPortal, OutputState};
 use crate::config::screenshot::ImageSaveLocation;
@@ -79,26 +77,6 @@ pub struct ScreenshotOptions {
 #[zbus(signature = "a{sv}")]
 pub struct ScreenshotResult {
     uri: String,
-}
-
-struct ScreenshotBytes {
-    bytes: Vec<u8>,
-}
-
-impl ScreenshotBytes {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self { bytes }
-    }
-}
-
-impl AsMimeTypes for ScreenshotBytes {
-    fn available(&self) -> std::borrow::Cow<'static, [String]> {
-        Cow::Owned(vec!["image/png".to_string()])
-    }
-
-    fn as_bytes(&self, mime_type: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
-        Some(Cow::Owned(self.bytes.clone()))
-    }
 }
 
 #[derive(zbus::SerializeDict, zbus::Type)]
@@ -760,11 +738,7 @@ pub fn update_msg(
                     None => cosmic::Task::none(),
                 };
             }
-            let mut cmds: Vec<cosmic::Task<cosmic::Action<crate::app::Msg>>> = portal
-                .outputs
-                .iter()
-                .map(|o| destroy_layer_surface(o.id))
-                .collect();
+            let cmds = portal.outputs.iter().map(|o| destroy_layer_surface(o.id));
             let Some(args) = portal.screenshot_args.take() else {
                 tracing::error!("Failed to find screenshot Args for Capture message.");
                 return cosmic::Task::batch(cmds);
@@ -778,72 +752,43 @@ pub fn update_msg(
                 ..
             } = args;
 
-            let mut success = true;
             let image_path = Screenshot::get_img_path(location);
 
-            match choice {
+            let image = match choice {
                 Choice::Output(name) => {
-                    if let Some(img) = images.remove(&name) {
-                        if let Ok(buffer) = Screenshot::save_rgba(&img.rgba, image_path.as_deref())
-                            .inspect_err(|err| {
-                                tracing::error!("Failed to capture screenshot: {:?}", err);
-                                success = false;
-                            })
-                        {
-                            cmds.push(clipboard::write_data(ScreenshotBytes::new(buffer)));
-                        }
-                    } else {
+                    let image = images.remove(&name).map(|img| img.rgba);
+                    if image.is_none() {
                         tracing::error!("Failed to find output {}", name);
-                        success = false;
                     }
+                    image
                 }
-                Choice::Rectangle(r, s) => {
-                    if let Some(RectDimension { width, height }) = r.dimensions() {
-                        // Construct Rgba image with size of rect
-                        // then overlay the part of each image that intersects with the rect
-                        //let mut img = RgbaImage::new(width.get(), height.get());
+                Choice::Rectangle(r, _) => r.dimensions().map(|_| {
+                    let frames = images
+                        .into_iter()
+                        .filter_map(|(name, raw_img)| {
+                            let output = outputs.iter().find(|o| o.name == name)?;
+                            let pos = output.logical_pos;
+                            let output_rect = Rect {
+                                left: pos.0,
+                                top: pos.1,
+                                right: pos.0 + output.logical_size.0 as i32,
+                                bottom: pos.1 + output.logical_size.1 as i32,
+                            };
 
-                        let frames = images
-                            .into_iter()
-                            .filter_map(|(name, raw_img)| {
-                                let output = outputs.iter().find(|o| o.name == name)?;
-                                let pos = output.logical_pos;
-                                let output_rect = Rect {
-                                    left: pos.0,
-                                    top: pos.1,
-                                    right: pos.0 + output.logical_size.0 as i32,
-                                    bottom: pos.1 + output.logical_size.1 as i32,
-                                };
-
-                                let intersect = r.intersect(output_rect)?;
-
-                                Some((raw_img.rgba, output_rect))
-                            })
-                            .collect::<Vec<_>>();
-                        let img = combined_image(r, frames);
-
-                        if let Ok(buffer) = Screenshot::save_rgba(&img, image_path.as_deref())
-                            .inspect_err(|err| {
-                                tracing::error!("Failed to capture screenshot: {:?}", err);
-                                success = false;
-                            })
-                        {
-                            cmds.push(clipboard::write_data(ScreenshotBytes::new(buffer)));
-                        }
-                    } else {
-                        success = false;
-                    }
-                }
+                            r.intersect(output_rect)?;
+                            Some((raw_img.rgba, output_rect))
+                        })
+                        .collect::<Vec<_>>();
+                    combined_image(r, frames)
+                }),
                 Choice::Window => unreachable!("Window capture is handled before taking the args"),
-            }
-
-            let response = capture_response(success, image_path.as_deref());
-
-            tokio::spawn(async move {
-                if let Err(err) = tx.send(response).await {
-                    tracing::error!("Failed to send screenshot event");
-                }
+            };
+            let buffer = image.and_then(|image| {
+                Screenshot::save_rgba(&image, image_path.as_deref())
+                    .inspect_err(|err| tracing::error!("Failed to capture screenshot: {err}"))
+                    .ok()
             });
+            tokio::spawn(finish_capture(tx, image_path, buffer));
             cosmic::Task::batch(cmds)
         }
         Msg::CaptureWithLocation(location) => {
@@ -981,16 +926,46 @@ pub fn update_msg(
     }
 }
 
-fn capture_response(success: bool, path: Option<&Path>) -> PortalResponse<ScreenshotResult> {
-    if success {
-        PortalResponse::Success(ScreenshotResult {
-            uri: path.map_or_else(
-                || "clipboard:///".into(),
-                |path| format!("file:///{}", path.display()),
-            ),
+async fn finish_capture(
+    tx: Sender<PortalResponse<ScreenshotResult>>,
+    path: Option<PathBuf>,
+    buffer: Option<Vec<u8>>,
+) {
+    let response = if let Some(buffer) = buffer {
+        // Data control can publish the PNG after the picker releases keyboard focus.
+        let copy_result = tokio::task::spawn_blocking(move || {
+            copy::Options::new().copy(
+                copy::Source::Bytes(buffer.into_boxed_slice()),
+                copy::MimeType::Specific("image/png".into()),
+            )
         })
+        .await;
+        let copied = match copy_result {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                tracing::error!("Failed to copy screenshot to clipboard: {err}");
+                false
+            }
+            Err(err) => {
+                tracing::error!("Screenshot clipboard task failed: {err}");
+                false
+            }
+        };
+        if copied || path.is_some() {
+            PortalResponse::Success(ScreenshotResult {
+                uri: path.map_or_else(
+                    || "clipboard:///".into(),
+                    |path| format!("file:///{}", path.display()),
+                ),
+            })
+        } else {
+            PortalResponse::Other
+        }
     } else {
         PortalResponse::Other
+    };
+    if tx.send(response).await.is_err() {
+        tracing::error!("Failed to send screenshot event");
     }
 }
 
@@ -1011,38 +986,32 @@ fn capture_window(
 
     portal.screenshot_previews = None;
     let Args { tx, location, .. } = portal.screenshot_args.take().unwrap();
-    let capture = cosmic::Task::future(async move {
+    tokio::spawn(async move {
         let path = Screenshot::get_img_path(location);
         let frame = helper
             .capture_screenshot_shm(CaptureSource::Toplevel(window))
             .await;
-        let result = tokio::task::spawn_blocking(move || {
+        let (path, buffer) = tokio::task::spawn_blocking(move || {
             let buffer = (|| {
                 let image = frame.ok_or_else(|| anyhow::anyhow!("window screencopy failed"))?;
                 Screenshot::save_rgba(&image.image_transformed()?, path.as_deref())
             })()
             .inspect_err(|err| tracing::error!("Failed to capture window: {err}"));
-            (
-                capture_response(buffer.is_ok(), path.as_deref()),
-                buffer.ok(),
-            )
+            (path, buffer.ok())
         })
         .await
-        .unwrap_or((PortalResponse::Other, None));
-        let _ = tx.send(result.0).await;
-        result.1
-    })
-    .then(|buffer| match buffer {
-        Some(buffer) => clipboard::write_data(ScreenshotBytes::new(buffer)),
-        None => cosmic::Task::none(),
+        .unwrap_or_else(|err| {
+            tracing::error!("Window screenshot task failed: {err}");
+            (None, None)
+        });
+        finish_capture(tx, path, buffer).await;
     });
 
     cosmic::Task::batch(
         portal
             .outputs
             .iter()
-            .map(|output| destroy_layer_surface(output.id))
-            .chain([capture]),
+            .map(|output| destroy_layer_surface(output.id)),
     )
 }
 
