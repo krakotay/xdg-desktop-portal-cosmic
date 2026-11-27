@@ -577,8 +577,7 @@ impl StreamData {
                             )
                         }
                     {
-                        if cursor_session.cursor_entered() {
-                            let position = cursor_session.cursor_position();
+                        if let Some(position) = cursor_session.cursor_position() {
                             cursor.update(self.cursor_frame.as_ref(), position);
                         } else {
                             cursor.clear();

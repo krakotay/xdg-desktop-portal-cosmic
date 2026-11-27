@@ -9,20 +9,23 @@ use cosmic::iced::runtime::clipboard;
 use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{
     IcedOutput, SctkLayerSurfaceSettings,
 };
-use cosmic::iced::{Length, Limits, window};
-use cosmic::widget::space;
+use cosmic::iced::{Length, Limits, Point, window};
+use cosmic::widget::{image as widget_image, space};
 use cosmic_client_toolkit::sctk::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
-use futures::stream::{FuturesUnordered, StreamExt};
+use cosmic_client_toolkit::toplevel_info::ToplevelInfo;
+use cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State;
+use futures::stream::{self, StreamExt};
 use image::RgbaImage;
 use rustix::fd::AsFd;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::Sender;
 
-use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_output::{Transform, WlOutput};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 
 use crate::app::{CosmicPortal, OutputState};
 use crate::config::screenshot::ImageSaveLocation;
@@ -31,6 +34,9 @@ use crate::wayland::{CaptureSource, ShmImage, WaylandHelper};
 use crate::widget::keyboard_wrapper::KeyboardWrapper;
 use crate::widget::rectangle_selection::DragState;
 use crate::{PortalResponse, fl, subscription};
+
+const PREVIEW_EDGE: u32 = 512;
+const PREVIEW_CONCURRENCY: usize = 2;
 
 #[derive(Clone, Debug)]
 pub struct ScreenshotImage {
@@ -168,54 +174,33 @@ impl Screenshot {
         Self { wayland_helper, tx }
     }
 
-    async fn interactive_toplevel_images(
-        &self,
-        outputs: &[Output],
-    ) -> anyhow::Result<HashMap<String, Vec<ScreenshotImage>>> {
-        let wayland_helper = self.wayland_helper.clone();
-        Ok(outputs
-            .iter()
-            .map(move |Output { output, name, .. }| {
-                let wayland_helper = wayland_helper.clone();
-                async move {
-                    let frame = wayland_helper
-                        .capture_output_toplevels_shm(output, false)
-                        .filter_map(|img| async { ScreenshotImage::new(img).ok() })
-                        .collect()
-                        .await;
-                    (name.clone(), frame)
-                }
-            })
-            .collect::<FuturesUnordered<_>>()
-            .collect::<HashMap<String, _>>()
-            .await)
-    }
-
     async fn interactive_output_images(
         &self,
         outputs: &[Output],
-        app_id: &str,
-    ) -> anyhow::Result<HashMap<String, ScreenshotImage>> {
-        // collect screenshots from each output
-
-        let wayland_helper = self.wayland_helper.clone();
-
-        let mut map = HashMap::with_capacity(outputs.len());
-        for Output {
-            output,
-            logical_position: (output_x, output_y),
-            name,
-            ..
-        } in outputs
-        {
-            let frame = wayland_helper
-                .capture_source_shm(CaptureSource::Output(output.clone()), false)
-                .await
-                .ok_or_else(|| anyhow::anyhow!("shm screencopy failed"))?;
-            map.insert(name.clone(), ScreenshotImage::new(frame)?);
-        }
-
-        Ok(map)
+    ) -> HashMap<String, ScreenshotImage> {
+        let requests: Vec<_> = outputs
+            .iter()
+            .map(|output| (output.output.clone(), output.name.clone()))
+            .collect();
+        stream::iter(requests)
+            .map(|(output, name)| async move {
+                let frame = self
+                    .wayland_helper
+                    .capture_screenshot_shm(CaptureSource::Output(output))
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("screencopy failed for {name}"))?;
+                let image =
+                    tokio::task::spawn_blocking(move || ScreenshotImage::new(frame)).await??;
+                Ok((name, image))
+            })
+            .buffer_unordered(4)
+            .filter_map(|result: anyhow::Result<_>| async {
+                result
+                    .inspect_err(|err| tracing::warn!("Failed to capture display: {err}"))
+                    .ok()
+            })
+            .collect()
+            .await
     }
 
     pub fn save_rgba(img: &RgbaImage, path: Option<&Path>) -> anyhow::Result<Vec<u8>> {
@@ -379,7 +364,9 @@ pub enum Msg {
     Cancel,
     Choice(Choice),
     OutputChanged(WlOutput),
-    WindowChosen(String, usize),
+    WindowChosen(ExtForeignToplevelHandleV1),
+    PointerAnchor(window::Id, Point),
+    WindowPreview(window::Id, ExtForeignToplevelHandleV1, widget_image::Handle),
     Location(usize),
 }
 
@@ -387,14 +374,14 @@ pub enum Msg {
 pub enum Choice {
     Output(String),
     Rectangle(Rect, DragState),
-    Window(String, Option<usize>),
+    Window,
 }
 
 impl From<&Choice> for config::screenshot::Choice {
     // Using a reference here to avoid requiring a temporary `Choice` that's only consumed
     fn from(value: &Choice) -> Self {
         match value {
-            Choice::Window(..) => config::screenshot::Choice::Window,
+            Choice::Window => config::screenshot::Choice::Window,
             Choice::Rectangle(..) => config::screenshot::Choice::Rectangle,
             Choice::Output(output) => config::screenshot::Choice::Output(Some(output.clone())),
         }
@@ -419,18 +406,89 @@ pub struct Args {
     pub parent_window: String,
     pub options: ScreenshotOptions,
     pub output_images: HashMap<String, ScreenshotImage>,
-    pub toplevel_images: HashMap<String, Vec<ScreenshotImage>>,
+    toplevels: HashMap<String, Vec<ToplevelInfo>>,
+    previews: HashMap<ExtForeignToplevelHandleV1, widget_image::Handle>,
+    pointer_anchor: Option<(String, Point)>,
     pub tx: Sender<PortalResponse<ScreenshotResult>>,
     pub choice: Choice,
     pub location: ImageSaveLocation,
     pub action: Action,
 }
 
+impl Args {
+    fn active_window(&self) -> Option<&ExtForeignToplevelHandleV1> {
+        self.toplevels
+            .values()
+            .flatten()
+            .find(|window| window.state.contains(&State::Activated))
+            .map(|window| &window.foreign_toplevel)
+    }
+}
+
 struct Output {
     output: WlOutput,
     logical_position: (i32, i32),
     logical_size: (i32, i32),
+    mode_size: Option<(i32, i32)>,
+    transform: Transform,
     name: String,
+}
+
+fn logical_cursor_position(
+    (x, y): (i32, i32),
+    (width, height): (i32, i32),
+    (logical_width, logical_height): (i32, i32),
+    transform: Transform,
+) -> Option<Point> {
+    if width <= 0 || height <= 0 || logical_width <= 0 || logical_height <= 0 {
+        return None;
+    }
+    // COSMIC transforms the output-local coordinates into the capture buffer's
+    // coordinates around the native mode size. Undo that transform before scaling.
+    let (x, y) = match transform {
+        Transform::Normal => (x, y),
+        Transform::_90 => (y, height.saturating_sub(x)),
+        Transform::_180 => (width.saturating_sub(x), height.saturating_sub(y)),
+        Transform::_270 => (width.saturating_sub(y), x),
+        Transform::Flipped => (width.saturating_sub(x), y),
+        Transform::Flipped90 => (y, x),
+        Transform::Flipped180 => (x, height.saturating_sub(y)),
+        Transform::Flipped270 => (width.saturating_sub(y), height.saturating_sub(x)),
+        _ => return None,
+    };
+    let (width, height) = if matches!(
+        transform,
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+    ) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    // The compositor can round the final physical coordinate up at a scaled edge.
+    let x = x.clamp(0, width) as f32 * logical_width as f32 / width as f32;
+    let y = y.clamp(0, height) as f32 * logical_height as f32 / height as f32;
+    Some(Point::new(x, y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_position_uses_logical_coordinates_on_scaled_displays() {
+        assert_eq!(
+            logical_cursor_position((1200, 600), (2400, 1200), (1600, 800), Transform::Normal),
+            Some(Point::new(800.0, 400.0)),
+        );
+    }
+
+    #[test]
+    fn cursor_position_undoes_native_output_rotation() {
+        assert_eq!(
+            logical_cursor_position((150, 1125), (2400, 1200), (800, 1600), Transform::_90),
+            Some(Point::new(750.0, 700.0)),
+        );
+    }
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Screenshot")]
@@ -475,6 +533,12 @@ impl Screenshot {
                 output,
                 logical_position,
                 logical_size,
+                mode_size: info
+                    .modes
+                    .iter()
+                    .find(|mode| mode.current)
+                    .map(|mode| mode.dimensions),
+                transform: info.transform,
                 name,
             });
         }
@@ -485,16 +549,44 @@ impl Screenshot {
 
         // if interactive, send image to be used by screenshot editor & await response via channel
         if options.interactive.unwrap_or_default() {
+            let started = std::time::Instant::now();
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
             let first_output = &*outputs[0].name;
-            let output_images = self
-                .interactive_output_images(&outputs, app_id)
-                .await
-                .unwrap_or_default();
-            let toplevel_images = self
-                .interactive_toplevel_images(&outputs)
-                .await
-                .unwrap_or_default();
+            // Request metadata before the display frames so the cursor can be resolved
+            // on the same Wayland queue before the picker opens, even if it never moves.
+            let cursors: Vec<_> = outputs
+                .iter()
+                .filter_map(|output| {
+                    self.wayland_helper
+                        .cursor_session(CaptureSource::Output(output.output.clone()))
+                        .map(|session| (output, session))
+                })
+                .collect();
+            let toplevels = outputs
+                .iter()
+                .map(|output| {
+                    (
+                        output.name.clone(),
+                        self.wayland_helper.output_toplevels(&output.output),
+                    )
+                })
+                .collect();
+            let output_images = self.interactive_output_images(&outputs).await;
+            let pointer_anchor = cursors.into_iter().find_map(|(output, cursor)| {
+                let point = logical_cursor_position(
+                    cursor.cursor_position()?,
+                    output.mode_size?,
+                    output.logical_size,
+                    output.transform,
+                )?;
+                Some((output.name.clone(), point))
+            });
+            tracing::debug!(elapsed = ?started.elapsed(), anchored = pointer_anchor.is_some(), "Prepared interactive screenshot");
+            if output_images.len() != outputs.len()
+                && !matches!(config.choice, config::screenshot::Choice::Window)
+            {
+                return PortalResponse::Other;
+            }
             // TODO: Maybe replace config's Choice with Choice from this file
             let choice = match config.choice {
                 config::screenshot::Choice::Output(Some(output))
@@ -516,7 +608,7 @@ impl Screenshot {
                         .unwrap_or_default();
                     Choice::Rectangle(rect, DragState::default())
                 }
-                config::screenshot::Choice::Window => Choice::Window(first_output.into(), None),
+                config::screenshot::Choice::Window => Choice::Window,
             };
             if let Err(err) = self
                 .tx
@@ -531,7 +623,9 @@ impl Screenshot {
                     },
                     options,
                     output_images,
-                    toplevel_images,
+                    toplevels,
+                    previews: HashMap::new(),
+                    pointer_anchor,
                     tx,
                     location: config.save_location,
                     // TODO cover all outputs at start of rectangle?
@@ -590,22 +684,31 @@ pub(crate) fn view(portal: &CosmicPortal, id: window::Id) -> cosmic::Element<'_,
         return space::horizontal().width(Length::Fixed(1.0)).into();
     };
 
-    let Some(img) = args.output_images.get(&output.name) else {
-        return space::horizontal().width(Length::Fixed(1.0)).into();
-    };
+    let img = args.output_images.get(&output.name);
+    let can_capture_desktop = portal
+        .outputs
+        .iter()
+        .all(|output| args.output_images.contains_key(&output.name));
     let theme = portal.core.system_theme().cosmic();
     KeyboardWrapper::new(
         crate::widget::screenshot::ScreenshotSelection::new(
             args.choice.clone(),
             img,
-            Msg::Capture,
+            can_capture_desktop,
+            (!matches!(args.choice, Choice::Window) || args.active_window().is_some())
+                .then_some(Msg::Capture),
             Msg::Cancel,
             output,
             id,
             Msg::OutputChanged,
             Msg::Choice,
-            &args.toplevel_images,
+            args.toplevels
+                .get(&output.name)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            &args.previews,
             Msg::WindowChosen,
+            Msg::PointerAnchor,
             &portal.location_options,
             args.location as usize,
             Msg::Location,
@@ -649,6 +752,14 @@ pub fn update_msg(
 ) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
     match msg {
         Msg::Capture => {
+            if let Some(args) = portal.screenshot_args.as_ref()
+                && matches!(args.choice, Choice::Window)
+            {
+                return match args.active_window().cloned() {
+                    Some(window) => update_msg(portal, Msg::WindowChosen(window)),
+                    None => cosmic::Task::none(),
+                };
+            }
             let mut cmds: Vec<cosmic::Task<cosmic::Action<crate::app::Msg>>> = portal
                 .outputs
                 .iter()
@@ -723,40 +834,10 @@ pub fn update_msg(
                         success = false;
                     }
                 }
-                Choice::Window(output, Some(window_i)) => {
-                    if let Some(img) = args
-                        .toplevel_images
-                        .get(&output)
-                        .and_then(|imgs| imgs.get(window_i))
-                    {
-                        if let Ok(buffer) = Screenshot::save_rgba(&img.rgba, image_path.as_deref())
-                            .inspect_err(|err| {
-                                tracing::error!("Failed to capture screenshot: {:?}", err);
-                                success = false;
-                            })
-                        {
-                            cmds.push(clipboard::write_data(ScreenshotBytes::new(buffer)));
-                        }
-                    } else {
-                        success = false;
-                    }
-                }
-                _ => {
-                    success = false;
-                }
+                Choice::Window => unreachable!("Window capture is handled before taking the args"),
             }
 
-            let response = if success && let Some(image_path) = image_path {
-                PortalResponse::Success(ScreenshotResult {
-                    uri: format!("file:///{}", image_path.display()),
-                })
-            } else if success && image_path.is_none() {
-                PortalResponse::Success(ScreenshotResult {
-                    uri: "clipboard:///".to_string(),
-                })
-            } else {
-                PortalResponse::Other
-            };
+            let response = capture_response(success, image_path.as_deref());
 
             tokio::spawn(async move {
                 if let Err(err) = tx.send(response).await {
@@ -775,6 +856,7 @@ pub fn update_msg(
             update_msg(portal, Msg::Capture)
         }
         Msg::Cancel => {
+            portal.screenshot_previews = None;
             let cmds = portal.outputs.iter().map(|o| destroy_layer_surface(o.id));
             let Some(args) = portal.screenshot_args.take() else {
                 tracing::error!("Failed to find screenshot Args for Cancel message.");
@@ -806,22 +888,29 @@ pub fn update_msg(
                 portal.config.screenshot.last_rectangle
             };
 
+            let mut previews = cosmic::Task::none();
             if let Some(args) = portal.screenshot_args.as_mut() {
+                let was_window = matches!(args.choice, Choice::Window);
                 args.choice = c;
+                if matches!(args.choice, Choice::Window) && !was_window {
+                    previews = start_window_previews(portal);
+                } else if !matches!(args.choice, Choice::Window) {
+                    portal.screenshot_previews = None;
+                }
             } else {
                 tracing::error!("Failed to find screenshot Args for Choice message.");
             }
             if should_save_config {
-                cosmic::task::message(crate::app::Msg::ConfigSetScreenshot(
+                let save = cosmic::task::message(crate::app::Msg::ConfigSetScreenshot(
                     config::screenshot::Screenshot {
                         choice,
                         last_rectangle: last_rect,
                         ..portal.config.screenshot
                     },
-                ))
-            } else {
-                cosmic::Task::none()
+                ));
+                return cosmic::Task::batch([previews, save]);
             }
+            previews
         }
         Msg::OutputChanged(wl_output) => {
             if let (Some(args), Some(o)) = (
@@ -842,13 +931,25 @@ pub fn update_msg(
             portal.active_output = Some(wl_output);
             cosmic::Task::none()
         }
-        Msg::WindowChosen(name, i) => {
-            if let Some(args) = portal.screenshot_args.as_mut() {
-                args.choice = Choice::Window(name, Some(i));
-            } else {
-                tracing::error!("Failed to find screenshot Args for WindowChosen message.");
+        Msg::WindowChosen(window) => capture_window(portal, window),
+        Msg::PointerAnchor(id, point) => {
+            if portal.screenshot_args.is_some()
+                && let Some(output) = portal.outputs.iter_mut().find(|output| output.id == id)
+            {
+                output.screenshot_anchor.get_or_insert(point);
             }
-            update_msg(portal, Msg::Capture)
+            cosmic::Task::none()
+        }
+        Msg::WindowPreview(generation, window, preview) => {
+            if portal
+                .screenshot_previews
+                .as_ref()
+                .is_some_and(|(id, _)| *id == generation)
+                && let Some(args) = portal.screenshot_args.as_mut()
+            {
+                args.previews.insert(window, preview);
+            }
+            cosmic::Task::none()
         }
         Msg::Location(loc) => {
             if let Some(args) = portal.screenshot_args.as_mut() {
@@ -880,31 +981,125 @@ pub fn update_msg(
     }
 }
 
+fn capture_response(success: bool, path: Option<&Path>) -> PortalResponse<ScreenshotResult> {
+    if success {
+        PortalResponse::Success(ScreenshotResult {
+            uri: path.map_or_else(
+                || "clipboard:///".into(),
+                |path| format!("file:///{}", path.display()),
+            ),
+        })
+    } else {
+        PortalResponse::Other
+    }
+}
+
+fn capture_window(
+    portal: &mut CosmicPortal,
+    window: ExtForeignToplevelHandleV1,
+) -> cosmic::app::Task<crate::app::Msg> {
+    let Some(helper) = portal.wayland_helper.clone() else {
+        return cosmic::Task::none();
+    };
+    if !portal
+        .screenshot_args
+        .as_ref()
+        .is_some_and(|args| matches!(args.choice, Choice::Window))
+    {
+        return cosmic::Task::none();
+    }
+
+    portal.screenshot_previews = None;
+    let Args { tx, location, .. } = portal.screenshot_args.take().unwrap();
+    let capture = cosmic::Task::future(async move {
+        let path = Screenshot::get_img_path(location);
+        let frame = helper
+            .capture_screenshot_shm(CaptureSource::Toplevel(window))
+            .await;
+        let result = tokio::task::spawn_blocking(move || {
+            let buffer = (|| {
+                let image = frame.ok_or_else(|| anyhow::anyhow!("window screencopy failed"))?;
+                Screenshot::save_rgba(&image.image_transformed()?, path.as_deref())
+            })()
+            .inspect_err(|err| tracing::error!("Failed to capture window: {err}"));
+            (
+                capture_response(buffer.is_ok(), path.as_deref()),
+                buffer.ok(),
+            )
+        })
+        .await
+        .unwrap_or((PortalResponse::Other, None));
+        let _ = tx.send(result.0).await;
+        result.1
+    })
+    .then(|buffer| match buffer {
+        Some(buffer) => clipboard::write_data(ScreenshotBytes::new(buffer)),
+        None => cosmic::Task::none(),
+    });
+
+    cosmic::Task::batch(
+        portal
+            .outputs
+            .iter()
+            .map(|output| destroy_layer_surface(output.id))
+            .chain([capture]),
+    )
+}
+
+fn start_window_previews(portal: &mut CosmicPortal) -> cosmic::app::Task<crate::app::Msg> {
+    let (Some(args), Some(helper)) = (&portal.screenshot_args, &portal.wayland_helper) else {
+        return cosmic::Task::none();
+    };
+    let generation = window::Id::unique();
+    let mut seen = HashSet::new();
+    let mut windows: Vec<_> = args
+        .toplevels
+        .values()
+        .flatten()
+        .filter(|info| {
+            !args.previews.contains_key(&info.foreign_toplevel)
+                && seen.insert(info.foreign_toplevel.clone())
+        })
+        .collect();
+    windows.sort_by_key(|info| !info.state.contains(&State::Activated));
+    let windows = windows
+        .into_iter()
+        .map(|info| info.foreign_toplevel.clone())
+        .collect::<Vec<_>>();
+    let helper = helper.clone();
+    let previews = stream::iter(windows.into_iter().map(move |window| {
+        let helper = helper.clone();
+        async move {
+            let frame = helper
+                .capture_screenshot_shm(CaptureSource::Toplevel(window.clone()))
+                .await?;
+            let preview = tokio::task::spawn_blocking(move || frame.thumbnail(PREVIEW_EDGE))
+                .await
+                .ok()?
+                .ok()?;
+            let handle = widget_image::Handle::from_rgba(
+                preview.width(),
+                preview.height(),
+                preview.into_raw(),
+            );
+            Some(crate::app::Msg::Screenshot(Msg::WindowPreview(
+                generation, window, handle,
+            )))
+        }
+    }))
+    .buffer_unordered(PREVIEW_CONCURRENCY)
+    .filter_map(std::future::ready);
+    let (task, handle) = cosmic::task::stream(previews).abortable();
+    portal.screenshot_previews = Some((generation, handle.abort_on_drop()));
+    task
+}
+
 pub fn update_args(
     portal: &mut CosmicPortal,
     args: Args,
 ) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-    let Args {
-        handle,
-        app_id,
-        parent_window,
-        options,
-        output_images: images,
-        tx,
-        choice,
-        action,
-        location,
-        toplevel_images,
-    } = &args;
-
-    if portal.outputs.len() != images.len() {
-        tracing::error!(
-            "Screenshot output count mismatch: {} != {}",
-            portal.outputs.len(),
-            images.len()
-        );
-        tracing::warn!("Screenshot outputs: {:?}", portal.outputs);
-        tracing::warn!("Screenshot images: {:?}", images.keys().collect::<Vec<_>>());
+    if portal.outputs.is_empty() {
+        tracing::warn!("No outputs available to show the screenshot picker");
         return cosmic::Task::none();
     }
 
@@ -942,45 +1137,51 @@ pub fn update_args(
         fl!("save-to", "documents"),
     ];
 
+    portal.screenshot_previews = None;
+    for output in &mut portal.outputs {
+        output.screenshot_anchor = args
+            .pointer_anchor
+            .as_ref()
+            .filter(|(name, _)| *name == output.name)
+            .map(|(_, point)| *point);
+    }
+    let show_previews = matches!(args.choice, Choice::Window);
+    let mut cmds = Vec::new();
     if portal.screenshot_args.replace(args).is_none() {
         // iterate over outputs and create a layer surface for each
-        let cmds: Vec<_> = portal
-            .outputs
-            .iter()
-            .map(
-                |OutputState {
-                     output, id, name, ..
-                 }| {
-                    let id = *id;
-                    let output = output.clone();
-                    let name = name.clone();
-                    cosmic::surface::surface_task::<crate::app::Msg>(
-                cosmic::surface::action::simple_layer_shell::<crate::app::Msg>(
-                    Default::default,
-                        move || {
-                            SctkLayerSurfaceSettings {
-                                    id,
-                                    layer: Layer::Overlay,
-                                    keyboard_interactivity: KeyboardInteractivity::Exclusive,
-                                    input_zone: None,
-                                    anchor: Anchor::all(),
-                                    output: IcedOutput::Output(output.clone()),
-                                    namespace: "screenshot".to_string(),
-                                    size: Some((None, None)),
-                                    exclusive_zone: -1,
-                                    size_limits: Limits::NONE.min_height(1.0).min_width(1.0),
-                                    ..Default::default()
-                                }
-                            },
+        cmds.extend(portal.outputs.iter().map(
+            |OutputState {
+                 output, id, name, ..
+             }| {
+                let id = *id;
+                let output = output.clone();
+                let name = name.clone();
+                cosmic::surface::surface_task::<crate::app::Msg>(
+                    cosmic::surface::action::simple_layer_shell::<crate::app::Msg>(
+                        Default::default,
+                        move || SctkLayerSurfaceSettings {
+                            id,
+                            layer: Layer::Overlay,
+                            keyboard_interactivity: KeyboardInteractivity::Exclusive,
+                            input_zone: None,
+                            anchor: Anchor::all(),
+                            output: IcedOutput::Output(output.clone()),
+                            namespace: "screenshot".to_string(),
+                            size: Some((None, None)),
+                            exclusive_zone: -1,
+                            size_limits: Limits::NONE.min_height(1.0).min_width(1.0),
+                            ..Default::default()
+                        },
                         None::<fn() -> cosmic::Element<'static, cosmic::Action<crate::app::Msg>>>,
-                        ),
-                    )
-                },
-            )
-            .collect();
-        cosmic::Task::batch(cmds)
+                    ),
+                )
+            },
+        ));
     } else {
         tracing::info!("Existing screenshot args updated");
-        cosmic::Task::none()
     }
+    if show_previews {
+        cmds.push(start_window_previews(portal));
+    }
+    cosmic::Task::batch(cmds)
 }

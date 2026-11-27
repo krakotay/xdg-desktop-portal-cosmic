@@ -16,16 +16,14 @@ use cosmic_client_toolkit::sctk::{self};
 use cosmic_client_toolkit::toplevel_info::{ToplevelInfo, ToplevelInfoState};
 use cosmic_client_toolkit::workspace::WorkspaceState;
 use futures::channel::oneshot;
-use futures::stream::{FuturesOrdered, Stream, StreamExt};
 use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
+use std::time::Duration;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_pointer, wl_seat, wl_shm, wl_shm_pool};
-use wayland_client::{Connection, Dispatch, DispatchError, QueueHandle, WEnum};
-use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
+use wayland_client::{Connection, Dispatch, DispatchError, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::workspace::v1::client::ext_workspace_handle_v1;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::{
     self, ZwpLinuxBufferParamsV1,
@@ -97,7 +95,7 @@ struct WaylandHelperInner {
     conn: wayland_client::Connection,
     outputs: Mutex<Vec<wl_output::WlOutput>>,
     output_infos: Mutex<HashMap<wl_output::WlOutput, OutputInfo>>,
-    output_toplevels: Mutex<HashMap<wl_output::WlOutput, Vec<ExtForeignToplevelHandleV1>>>,
+    output_toplevels: Mutex<HashMap<wl_output::WlOutput, Vec<ToplevelInfo>>>,
     toplevels: Mutex<Vec<ToplevelInfo>>,
     qh: QueueHandle<AppData>,
     capturer: Capturer,
@@ -159,7 +157,7 @@ impl AppData {
                         })
                 })?;
 
-                Some((o, info.foreign_toplevel.clone()))
+                Some((o, info))
             })
             .fold(
                 std::collections::HashMap::new(),
@@ -259,33 +257,25 @@ impl Session {
 }
 
 struct CursorSessionInner {
-    capture_session: CaptureSession,
-    _capture_cursor_session: CaptureCursorSession,
-    cursor_entered: AtomicBool,
-    // Pack x and y into a single atomic
-    cursor_position: AtomicU64,
-    cursor_hotspot: AtomicU64,
+    protocol: CaptureCursorSession,
+    state: Arc<CursorState>,
+}
+
+#[derive(Default)]
+struct CursorState {
+    position: Mutex<Option<(i32, i32)>>,
+    hotspot: Mutex<(i32, i32)>,
 }
 
 pub struct CursorSession(Arc<CursorSessionInner>);
 
 impl CursorSession {
-    pub fn cursor_entered(&self) -> bool {
-        self.0.cursor_entered.load(Ordering::Relaxed)
-    }
-
-    pub fn cursor_position(&self) -> (i32, i32) {
-        let value = self.0.cursor_position.load(Ordering::Relaxed).to_ne_bytes();
-        let x = i32::from_ne_bytes(value[..4].try_into().unwrap());
-        let y = i32::from_ne_bytes(value[4..].try_into().unwrap());
-        (x, y)
+    pub fn cursor_position(&self) -> Option<(i32, i32)> {
+        *self.0.state.position.lock().unwrap()
     }
 
     fn cursor_hotspot(&self) -> (i32, i32) {
-        let value = self.0.cursor_hotspot.load(Ordering::Relaxed).to_ne_bytes();
-        let x = i32::from_ne_bytes(value[..4].try_into().unwrap());
-        let y = i32::from_ne_bytes(value[4..].try_into().unwrap());
-        (x, y)
+        *self.0.state.hotspot.lock().unwrap()
     }
 }
 
@@ -399,32 +389,14 @@ impl WaylandHelper {
         }
     }
 
-    pub fn capture_output_toplevels_shm<'a>(
-        &'a self,
-        output: &wl_output::WlOutput,
-        overlay_cursor: bool,
-    ) -> impl Stream<Item = ShmImage<OwnedFd>> + 'a {
-        // get the active workspace for this output
-        // get the toplevels for that workspace
-        // capture each toplevel
-
-        let toplevels = self
-            .inner
+    pub fn output_toplevels(&self, output: &wl_output::WlOutput) -> Vec<ToplevelInfo> {
+        self.inner
             .output_toplevels
             .lock()
             .unwrap()
             .get(output)
             .cloned()
-            .unwrap_or_default();
-
-        toplevels
-            .into_iter()
-            .map(|foreign_toplevel| {
-                let source = CaptureSource::Toplevel(foreign_toplevel.clone());
-                self.capture_source_shm(source, overlay_cursor)
-            })
-            .collect::<FuturesOrdered<_>>()
-            .filter_map(|x| async { x })
+            .unwrap_or_default()
     }
 
     pub fn capture_source_session(&self, source: CaptureSource, overlay_cursor: bool) -> Session {
@@ -475,8 +447,13 @@ impl WaylandHelper {
             .await?;
 
         let fd = buffer::create_memfd(width, height);
-        let buffer =
-            self.create_shm_buffer(&fd, width, height, width * 4, wl_shm::Format::Abgr8888);
+        let buffer = ShmBuffer(self.create_shm_buffer(
+            &fd,
+            width,
+            height,
+            width * 4,
+            wl_shm::Format::Abgr8888,
+        ));
 
         let damage = &[Rect {
             x: 0,
@@ -484,8 +461,7 @@ impl WaylandHelper {
             width: width as i32,
             height: height as i32,
         }];
-        let res = session.capture_wl_buffer(&buffer, damage).await;
-        buffer.destroy();
+        let res = session.capture_wl_buffer(&buffer.0, damage).await;
 
         if let Ok(frame) = res {
             let transform = match frame.transform {
@@ -503,53 +479,62 @@ impl WaylandHelper {
         }
     }
 
+    pub async fn capture_screenshot_shm(&self, source: CaptureSource) -> Option<ShmImage<OwnedFd>> {
+        if matches!(&source, CaptureSource::Toplevel(window) if !window.is_alive()) {
+            return None;
+        }
+        // A window or display may disappear while the picker is open.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            self.capture_source_shm(source, false),
+        )
+        .await
+        .ok()?
+    }
+
+    pub fn cursor_session(&self, source: CaptureSource) -> Option<CursorSession> {
+        let pointer = self.inner.pointer.lock().unwrap();
+        let (_, pointer) = pointer.as_ref()?;
+        let state = Arc::new(CursorState::default());
+        let protocol = self
+            .inner
+            .capturer
+            .create_cursor_session(
+                &source,
+                pointer,
+                &self.inner.qh,
+                CursorSessionData {
+                    state: Arc::downgrade(&state),
+                    session_data: ScreencopyCursorSessionData::default(),
+                },
+            )
+            .ok()?;
+        Some(CursorSession(Arc::new(CursorSessionInner {
+            protocol: protocol,
+            state,
+        })))
+    }
+
     pub fn capture_source_cursor_session(
         &self,
         source: CaptureSource,
     ) -> Option<(CursorSession, cursor_stream::CursorStream)> {
-        let pointer = self.inner.pointer.lock().unwrap();
-        let (_, pointer) = pointer.as_ref()?;
+        let cursor_session = self.cursor_session(source)?;
+        let capture_session = cursor_session
+            .0
+            .protocol
+            .capture_session(
+                &self.inner.qh,
+                CursorCaptureSessionData {
+                    session_data: ScreencopySessionData::default(),
+                    waker: Mutex::new(None),
+                    formats: Mutex::new(None),
+                },
+            )
+            .ok()?;
 
-        let cursor_session = CursorSession(Arc::new_cyclic(|weak_session| {
-            let capture_cursor_session = self
-                .inner
-                .capturer
-                .create_cursor_session(
-                    &source,
-                    pointer,
-                    &self.inner.qh,
-                    CursorSessionData {
-                        session: weak_session.clone(),
-                        session_data: ScreencopyCursorSessionData::default(),
-                    },
-                )
-                .unwrap();
-
-            let capture_session = capture_cursor_session
-                .capture_session(
-                    &self.inner.qh,
-                    CursorCaptureSessionData {
-                        session_data: ScreencopySessionData::default(),
-                        waker: Mutex::new(None),
-                        formats: Mutex::new(None),
-                    },
-                )
-                .unwrap();
-
-            CursorSessionInner {
-                capture_session,
-                _capture_cursor_session: capture_cursor_session,
-                cursor_entered: AtomicBool::new(false),
-                cursor_position: AtomicU64::new(0),
-                cursor_hotspot: AtomicU64::new(0),
-            }
-        }));
-
-        let cursor_stream = cursor_stream::CursorStream::new(
-            &cursor_session,
-            &cursor_session.0.capture_session,
-            self,
-        );
+        let cursor_stream =
+            cursor_stream::CursorStream::new(&cursor_session, &capture_session, self);
 
         Some((cursor_session, cursor_stream))
     }
@@ -625,6 +610,14 @@ pub struct ShmImage<T: AsFd> {
     pub transform: wl_output::Transform,
 }
 
+struct ShmBuffer(wl_buffer::WlBuffer);
+
+impl Drop for ShmBuffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
 impl<T: AsFd> ShmImage<T> {
     pub fn image(&self) -> anyhow::Result<image::RgbaImage> {
         let mmap = unsafe { memmap2::Mmap::map(&self.fd.as_fd())? };
@@ -633,10 +626,39 @@ impl<T: AsFd> ShmImage<T> {
     }
 
     pub fn image_transformed(&self) -> anyhow::Result<image::RgbaImage> {
-        let mut image = image::DynamicImage::from(self.image()?);
+        Ok(self.orient(self.image()?))
+    }
+
+    pub fn thumbnail(&self, max_edge: u32) -> anyhow::Result<image::RgbaImage> {
+        use image::GenericImageView;
+
+        anyhow::ensure!(self.width != 0 && self.height != 0, "ShmImage is empty");
+        let mmap = unsafe { memmap2::Mmap::map(&self.fd.as_fd())? };
+        let source =
+            image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(self.width, self.height, &mmap[..])
+                .ok_or_else(|| anyhow::anyhow!("ShmImage had incorrect size"))?;
+        let longest = u64::from(self.width.max(self.height));
+        let scale = u64::from(max_edge).min(longest);
+        let width = ((u64::from(self.width) * scale / longest) as u32).max(1);
+        let height = ((u64::from(self.height) * scale / longest) as u32).max(1);
+
+        // Sample the mapped pixels directly. Copying or filtering the entire frame first
+        // is expensive for large windows, and the picker only needs a small preview.
+        let thumbnail = image::RgbaImage::from_fn(width, height, |x, y| {
+            let source_x =
+                ((2 * u64::from(x) + 1) * u64::from(self.width) / (2 * u64::from(width))) as u32;
+            let source_y =
+                ((2 * u64::from(y) + 1) * u64::from(self.height) / (2 * u64::from(height))) as u32;
+            GenericImageView::get_pixel(&source, source_x, source_y)
+        });
+        Ok(self.orient(thumbnail))
+    }
+
+    fn orient(&self, image: image::RgbaImage) -> image::RgbaImage {
+        let mut image = image::DynamicImage::from(image);
         image.apply_orientation(wl_transform_to_image_orientation(self.transform));
         match image {
-            image::DynamicImage::ImageRgba8(image) => Ok(image),
+            image::DynamicImage::ImageRgba8(image) => image,
             _ => unreachable!(),
         }
     }
@@ -770,18 +792,6 @@ impl ScreencopyHandler for AppData {
         }
     }
 
-    fn cursor_enter(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        session: &CaptureCursorSession,
-    ) {
-        let data = session.data::<CursorSessionData>().unwrap();
-        if let Some(session) = data.session.upgrade() {
-            session.cursor_entered.store(true, Ordering::Relaxed);
-        }
-    }
-
     fn cursor_leave(
         &mut self,
         _conn: &Connection,
@@ -789,8 +799,8 @@ impl ScreencopyHandler for AppData {
         session: &CaptureCursorSession,
     ) {
         let data = session.data::<CursorSessionData>().unwrap();
-        if let Some(session) = data.session.upgrade() {
-            session.cursor_entered.store(false, Ordering::Relaxed);
+        if let Some(state) = data.state.upgrade() {
+            *state.position.lock().unwrap() = None;
         }
     }
 
@@ -803,12 +813,8 @@ impl ScreencopyHandler for AppData {
         y: i32,
     ) {
         let data = session.data::<CursorSessionData>().unwrap();
-        if let Some(session) = data.session.upgrade() {
-            let mut value = [0; 8];
-            value[..4].copy_from_slice(&x.to_ne_bytes());
-            value[4..].copy_from_slice(&y.to_ne_bytes());
-            let value = u64::from_ne_bytes(value);
-            session.cursor_position.store(value, Ordering::Relaxed);
+        if let Some(state) = data.state.upgrade() {
+            *state.position.lock().unwrap() = Some((x, y));
         }
     }
 
@@ -821,12 +827,8 @@ impl ScreencopyHandler for AppData {
         y: i32,
     ) {
         let data = session.data::<CursorSessionData>().unwrap();
-        if let Some(session) = data.session.upgrade() {
-            let mut value = [0; 8];
-            value[..4].copy_from_slice(&x.to_ne_bytes());
-            value[4..].copy_from_slice(&y.to_ne_bytes());
-            let value = u64::from_ne_bytes(value);
-            session.cursor_hotspot.store(value, Ordering::Relaxed);
+        if let Some(state) = data.state.upgrade() {
+            *state.hotspot.lock().unwrap() = (x, y);
         }
     }
 }
@@ -972,7 +974,7 @@ impl ScreencopySessionDataExt for SessionData {
 }
 
 struct CursorSessionData {
-    session: Weak<CursorSessionInner>,
+    state: Weak<CursorState>,
     session_data: ScreencopyCursorSessionData,
 }
 

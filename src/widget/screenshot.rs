@@ -7,15 +7,18 @@ use cosmic::cosmic_theme::Spacing;
 use cosmic::iced::core::gradient::Linear;
 use cosmic::iced::core::widget::Tree;
 use cosmic::iced::core::{
-    Alignment, Background, Border, ContentFit, Degrees, Layout, Length, Point, Size, layout,
-    overlay,
+    Alignment, Background, Border, ContentFit, Degrees, Layout, Length, Point, Rectangle, Size,
+    layout, overlay,
 };
-use cosmic::iced::{self, window};
+use cosmic::iced::{self, Event, mouse, window};
 use cosmic::widget::{
-    self, button, divider, dropdown, icon, image, layer_container, row, space, svg, text,
+    self, button, column, divider, dropdown, icon, image, layer_container, row, space, svg, text,
 };
 use cosmic_bg_config::Source;
+use cosmic_client_toolkit::toplevel_info::ToplevelInfo;
+use cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State;
 use wayland_client::protocol::wl_output::WlOutput;
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 
 use crate::app::OutputState;
 use crate::fl;
@@ -33,6 +36,58 @@ pub struct ScreenshotSelection<'a, Msg> {
     pub bg_element: Element<'a, Msg>,
     pub fg_element: Element<'a, Msg>,
     pub menu_element: Element<'a, Msg>,
+    on_pointer_anchor: Option<Box<dyn Fn(Point) -> Msg + 'a>>,
+}
+
+struct WindowGrid {
+    columns: usize,
+    cell: Size,
+    gap: f32,
+}
+
+impl WindowGrid {
+    fn new(count: usize, available: Size, gap: f32) -> Self {
+        let aspect = available.width / available.height.max(1.0);
+        let columns = ((count as f32 * aspect / 1.6).sqrt().round() as usize).clamp(1, count);
+        let rows = count.div_ceil(columns);
+        let gap = gap
+            .min(available.width / (2 * columns) as f32)
+            .min(available.height / (2 * rows) as f32);
+        let cell = Size::new(
+            (available.width - gap * (columns - 1) as f32) / columns as f32,
+            (available.height - gap * (rows - 1) as f32) / rows as f32,
+        );
+        Self { columns, cell, gap }
+    }
+
+    fn nearest_cell(&self, point: Point, count: usize, width: f32) -> usize {
+        let bounds = |slot: usize| {
+            let row = slot / self.columns;
+            let col = slot % self.columns;
+            let row_len = (count - row * self.columns).min(self.columns);
+            let row_width = row_len as f32 * (self.cell.width + self.gap) - self.gap;
+            Rectangle::new(
+                Point::new(
+                    (width - row_width) / 2.0 + col as f32 * (self.cell.width + self.gap),
+                    row as f32 * (self.cell.height + self.gap),
+                ),
+                self.cell,
+            )
+        };
+        let distance = |slot| {
+            let bounds = bounds(slot);
+            let dx = (bounds.x - point.x)
+                .max(point.x - bounds.x - bounds.width)
+                .max(0.0);
+            let dy = (bounds.y - point.y)
+                .max(point.y - bounds.y - bounds.height)
+                .max(0.0);
+            dx * dx + dy * dy
+        };
+        (0..count)
+            .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+            .unwrap()
+    }
 }
 
 // children structure depends on current choice
@@ -62,22 +117,24 @@ where
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         choice: Choice,
-        image: &ScreenshotImage,
-        on_capture: Msg,
+        image: Option<&ScreenshotImage>,
+        can_capture_desktop: bool,
+        on_capture: Option<Msg>,
         on_cancel: Msg,
         output: &OutputState,
         window_id: window::Id,
         on_output_change: impl Fn(WlOutput) -> Msg,
         on_choice_change: impl Fn(Choice) -> Msg + 'static + Clone,
-        toplevel_images: &HashMap<String, Vec<ScreenshotImage>>,
-        toplevel_chosen: impl Fn(String, usize) -> Msg,
+        windows: &'a [ToplevelInfo],
+        previews: &'a HashMap<ExtForeignToplevelHandleV1, image::Handle>,
+        toplevel_chosen: impl Fn(ExtForeignToplevelHandleV1) -> Msg + 'a,
+        on_pointer_anchor: impl Fn(window::Id, Point) -> Msg + 'a,
         save_locations: &'a Vec<String>,
         selected_save_location: usize,
         dropdown_selected: impl Fn(usize) -> Msg + 'static + Clone,
         spacing: Spacing,
         dnd_id: u128,
     ) -> Self {
-        let space_l = spacing.space_l;
         let space_s = spacing.space_s;
         let space_xs = spacing.space_xs;
         let space_xxs = spacing.space_xxs;
@@ -100,54 +157,84 @@ where
                 move |s, r| on_choice_change_clone(Choice::Rectangle(r, s)),
             )
             .into(),
-            Choice::Output(_) => {
-                OutputSelection::new(on_output_change(output.output.clone()), on_capture.clone())
-                    .into()
-            }
-            Choice::Window(..) => {
-                let imgs = toplevel_images
-                    .get(&output.name)
-                    .map(|x| x.as_slice())
-                    .unwrap_or_default();
-                let total_img_width = imgs.iter().map(|img| img.width()).sum::<u32>();
+            Choice::Output(_) => OutputSelection::new(
+                on_output_change(output.output.clone()),
+                on_capture.clone().unwrap(),
+            )
+            .into(),
+            Choice::Window if windows.is_empty() => space::vertical().into(),
+            Choice::Window => {
+                let inset = f32::from(space_s);
+                let anchor = output.screenshot_anchor;
+                let active = windows
+                    .iter()
+                    .position(|window| window.state.contains(&State::Activated));
+                layer_container(iced::widget::responsive(move |available| {
+                    let grid = WindowGrid::new(windows.len(), available, f32::from(space_xs));
+                    let mut order: Vec<_> = (0..windows.len()).collect();
+                    if let Some(active) = active {
+                        let point = anchor.map_or(
+                            Point::new(available.width / 2.0, available.height / 2.0),
+                            |point| Point::new(point.x - inset, point.y - inset),
+                        );
+                        order.swap(
+                            active,
+                            grid.nearest_cell(point, windows.len(), available.width),
+                        );
+                    }
 
-                let img_buttons = imgs.iter().enumerate().map(|(i, img)| {
-                    let portion =
-                        (img.width() as u64 * u16::MAX as u64 / total_img_width as u64).max(1);
-                    layer_container(
-                        button::custom(
-                            image::Image::new(img.handle.clone())
-                                .content_fit(ContentFit::ScaleDown),
-                        )
-                        .on_press(toplevel_chosen(output.name.clone(), i))
-                        .class(cosmic::theme::Button::Image),
-                    )
+                    column::with_children(order.chunks(grid.columns).map(|indices| {
+                        row::with_children(indices.iter().map(|&index| {
+                            let window = &windows[index];
+                            let preview: Element<'_, Msg> =
+                                if let Some(handle) = previews.get(&window.foreign_toplevel) {
+                                    image::Image::new(handle.clone())
+                                        .width(Length::Fill)
+                                        .height(Length::Fill)
+                                        .content_fit(ContentFit::Contain)
+                                        .into()
+                                } else {
+                                    let title = if window.title.is_empty() {
+                                        &window.app_id
+                                    } else {
+                                        &window.title
+                                    };
+                                    layer_container(text(title))
+                                        .class(cosmic::theme::Container::Card)
+                                        .center_x(Length::Fill)
+                                        .center_y(Length::Fill)
+                                        .padding(space_xs)
+                                        .into()
+                                };
+                            button::custom(preview)
+                                .width(Length::Fixed(grid.cell.width))
+                                .height(Length::Fixed(grid.cell.height))
+                                .padding(0)
+                                .class(cosmic::theme::Button::Image)
+                                .on_press(toplevel_chosen(window.foreign_toplevel.clone()))
+                                .into()
+                        }))
+                        .spacing(grid.gap)
+                        .into()
+                    }))
+                    .width(Length::Fill)
+                    .spacing(grid.gap)
                     .align_x(Alignment::Center)
-                    .width(Length::FillPortion(portion as u16))
-                    .height(Length::Shrink)
                     .into()
-                });
-                layer_container(
-                    row::with_children(img_buttons)
-                        .spacing(space_l)
-                        .width(Length::Fill)
-                        .align_y(Alignment::Center)
-                        .padding(space_l),
-                )
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .width(Length::Fill)
-                .height(Length::Fill)
+                }))
+                .padding(inset)
                 .into()
             }
         };
 
-        let bg_element = match choice {
-            Choice::Output(_) | Choice::Rectangle(..) => image::Image::new(image.handle.clone())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            Choice::Window(..) => match output.bg_source.clone() {
+        let bg_element = match (&choice, image) {
+            (Choice::Output(_) | Choice::Rectangle(..), Some(image)) => {
+                image::Image::new(image.handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
+            _ => match output.bg_source.clone() {
                 Some(Source::Path(path)) => image::Image::new(image::Handle::from_path(path))
                     .content_fit(ContentFit::Cover)
                     .width(Length::Fill)
@@ -228,16 +315,15 @@ where
                         )
                         .selected(matches!(choice, Choice::Rectangle(..)))
                         .class(cosmic::theme::Button::Icon)
-                        .on_press(on_choice_change(Choice::Rectangle(
-                            Rect::default(),
-                            DragState::None
+                        .on_press_maybe(can_capture_desktop.then(|| on_choice_change(
+                            Choice::Rectangle(Rect::default(), DragState::None)
                         )))
                         .padding(space_xs),
                         button::custom(
                             icon::Icon::from(
                                 icon::from_name("screenshot-window-symbolic").size(64)
                             )
-                            .class(if matches!(choice, Choice::Window(..)) {
+                            .class(if matches!(choice, Choice::Window) {
                                 active_icon.clone()
                             } else {
                                 cosmic::theme::Svg::default()
@@ -245,9 +331,9 @@ where
                             .width(Length::Fixed(40.0))
                             .height(Length::Fixed(40.0))
                         )
-                        .selected(matches!(choice, Choice::Window(..)))
+                        .selected(matches!(choice, Choice::Window))
                         .class(cosmic::theme::Button::Icon)
-                        .on_press(on_choice_change(Choice::Window(output.name.clone(), None)))
+                        .on_press(on_choice_change(Choice::Window))
                         .padding(space_xs),
                         button::custom(
                             icon::Icon::from(
@@ -265,20 +351,18 @@ where
                         )
                         .selected(matches!(choice, Choice::Output(..)))
                         .class(cosmic::theme::Button::Icon)
-                        .on_press(on_choice_change(Choice::Output(output.name.clone())))
+                        .on_press_maybe(
+                            can_capture_desktop
+                                .then(|| on_choice_change(Choice::Output(output.name.clone())))
+                        )
                         .padding(space_xs)
                     ]
                     .spacing(space_s)
                     .align_y(Alignment::Center),
                     divider::vertical::light().height(Length::Fixed(64.0)),
-                    button::custom(text(fl!("capture"))).on_press_maybe(
-                        if let Choice::Rectangle(r, ..) = choice {
-                            // Disable button on empty selection
-                            r.dimensions().is_some().then_some(on_capture)
-                        } else {
-                            Some(on_capture)
-                        }
-                    ),
+                    button::custom(text(fl!("capture"))).on_press_maybe(on_capture.filter(
+                        |_| !matches!(choice, Choice::Rectangle(r, ..) if r.dimensions().is_none())
+                    )),
                     divider::vertical::light().height(Length::Fixed(64.0)),
                     Element::from(dropdown(
                         save_locations.as_slice(),
@@ -316,6 +400,10 @@ where
             })))
             .into(),
             choice,
+            on_pointer_anchor: output.screenshot_anchor.is_none().then(|| {
+                Box::new(move |point| on_pointer_anchor(window_id, point))
+                    as Box<dyn Fn(Point) -> Msg>
+            }),
         }
     }
 }
@@ -376,6 +464,12 @@ impl<'a, Msg> cosmic::widget::Widget<Msg, cosmic::Theme, cosmic::Renderer>
         shell: &mut cosmic::iced::core::Shell<'_, Msg>,
         viewport: &cosmic::iced::core::Rectangle,
     ) {
+        if let Some(on_anchor) = &self.on_pointer_anchor
+            && matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }))
+            && let Some(position) = cursor.position()
+        {
+            shell.publish(on_anchor(position));
+        }
         let children = [
             &mut self.bg_element,
             &mut self.fg_element,
@@ -463,19 +557,26 @@ impl<'a, Msg> cosmic::widget::Widget<Msg, cosmic::Theme, cosmic::Renderer>
             .bg_element
             .as_widget_mut()
             .layout(bg_image, renderer, limits);
-        let fg_node = self
-            .fg_element
-            .as_widget_mut()
-            .layout(&mut children[1], renderer, limits);
         let mut menu_node =
             self.menu_element
                 .as_widget_mut()
                 .layout(&mut children[2], renderer, limits);
         let menu_bounds = menu_node.bounds();
+        let menu_top = (limits.max().height - menu_bounds.height - 32.0).max(0.0);
         menu_node = menu_node.move_to(Point {
             x: (limits.max().width - menu_bounds.width) / 2.0,
-            y: limits.max().height - menu_bounds.height - 32.0,
+            y: menu_top,
         });
+        let grid_limits = limits.max_height(menu_top);
+        let fg_node = self.fg_element.as_widget_mut().layout(
+            &mut children[1],
+            renderer,
+            if matches!(self.choice, Choice::Window) {
+                &grid_limits
+            } else {
+                limits
+            },
+        );
 
         layout::Node::with_children(
             limits.resolve(Length::Fill, Length::Fill, Size::ZERO),
@@ -538,5 +639,32 @@ where
 {
     fn from(w: ScreenshotSelection<'a, Message>) -> cosmic::Element<'a, Message> {
         Element::new(w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_grid_prefers_the_cell_at_the_pointer() {
+        let area = Size::new(1200.0, 800.0);
+        let grid = WindowGrid::new(6, area, 16.0);
+        assert_eq!(grid.columns, 2);
+        assert_eq!(
+            grid.nearest_cell(Point::new(1100.0, 650.0), 6, area.width),
+            5
+        );
+    }
+
+    #[test]
+    fn window_grid_skips_empty_cells_in_the_last_row() {
+        let area = Size::new(1200.0, 800.0);
+        let grid = WindowGrid::new(5, area, 16.0);
+        assert_eq!(grid.columns, 2);
+        assert_eq!(
+            grid.nearest_cell(Point::new(1100.0, 790.0), 5, area.width),
+            4
+        );
     }
 }

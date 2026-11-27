@@ -7,7 +7,7 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::get_layer_s
 use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{
     IcedMargin, SctkLayerSurfaceSettings,
 };
-use cosmic::iced::{Event, Length, Limits, Subscription, event, window};
+use cosmic::iced::{Event, Length, Limits, Point, Subscription, event, task, window};
 use cosmic::{Task, app, cosmic_config, widget};
 use cosmic_client_toolkit::sctk::shell::wlr_layer;
 use std::collections::HashMap;
@@ -39,6 +39,7 @@ pub struct CosmicPortal {
     pub file_choosers: HashMap<window::Id, (file_chooser::Args, file_chooser::Dialog)>,
 
     pub screenshot_args: Option<screenshot::Args>,
+    pub screenshot_previews: Option<(window::Id, task::Handle)>,
     pub screencast_args: Option<screencast_dialog::Args>,
     pub screencast_tab_model:
         widget::segmented_button::Model<widget::segmented_button::SingleSelect>,
@@ -59,7 +60,7 @@ pub struct OutputState {
     pub name: String,
     pub logical_size: (u32, u32),
     pub logical_pos: (i32, i32),
-    pub has_pointer: bool,
+    pub screenshot_anchor: Option<Point>,
     pub bg_source: Option<cosmic_bg_config::Source>,
 }
 
@@ -119,6 +120,7 @@ impl cosmic::Application for CosmicPortal {
                 access_args: Default::default(),
                 file_choosers: Default::default(),
                 screenshot_args: Default::default(),
+                screenshot_previews: None,
                 screencast_args: Default::default(),
                 screencast_tab_model: Default::default(),
                 remote_desktop_args: Default::default(),
@@ -228,7 +230,7 @@ impl cosmic::Application for CosmicPortal {
                                 .map(|(w, h)| (w as u32, h as u32))
                                 .unwrap(),
                             logical_pos: info.logical_position.unwrap(),
-                            has_pointer: false,
+                            screenshot_anchor: None,
                             bg_source: None,
                         })
                     }
@@ -257,7 +259,7 @@ impl cosmic::Application for CosmicPortal {
                                     .map(|(w, h)| (w as u32, h as u32))
                                     .unwrap(),
                                 logical_pos: info.logical_position.unwrap(),
-                                has_pointer: false,
+                                screenshot_anchor: None,
                                 bg_source: None,
                             });
                         }
